@@ -1,1 +1,2 @@
+customtkinter
 pycryptodome==4.4.0
