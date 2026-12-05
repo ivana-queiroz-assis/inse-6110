@@ -12,6 +12,7 @@ USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 MIN_PASSWORD_LENGTH = 8
 ROLES = ("lawyer", "client")
 PACKAGE_FIELDS = ("signature", "aes_encrypted", "ciphertext", "tag", "nonce")
+BLOCKED_STATUSES = ("integrity_failed", "signature_invalid", "wrong_key")
 
 # Database and Query Initialization
 _USERS = ("SELECT id, username, role, salt, password_hash AS pw_hash, public_key, "
@@ -24,8 +25,8 @@ _FILES = (
     "s.username AS sender, r.username AS recipient, "
     "(SELECT a.details FROM audit_log a WHERE a.file_id = f.id AND a.action = 'UPLOAD' "
     "   AND a.success = 1 ORDER BY a.id LIMIT 1) AS upload_details, "
-    "EXISTS (SELECT 1 FROM audit_log a WHERE a.file_id = f.id AND a.action = 'DOWNLOAD' "
-    "   AND a.success = 1) AS opened "
+    "(SELECT a.details FROM audit_log a WHERE a.file_id = f.id AND a.action = 'VERIFY' "
+    "   ORDER BY a.id DESC LIMIT 1) AS last_verify "
     "FROM files f JOIN users s ON s.id = f.owner_id JOIN users r ON r.id = f.recipient_id "
 )
 
@@ -103,6 +104,10 @@ def _files(sql, args=()):
     for row in rows:
         details = row.pop("upload_details") or ""
         row["doc_hash"] = bytes.fromhex(details[7:]) if details.startswith("sha256=") else b""
+        last = row.pop("last_verify") or ""
+        row["verify_status"] = last[7:] if last.startswith("status=") else None
+        row["opened"] = row["verify_status"] == "verified"
+        row["tampered"] = row["verify_status"] in BLOCKED_STATUSES
     return rows
 
 # Storing Encrypted Files that will sent between lawyer and client
@@ -150,12 +155,11 @@ def replace_crypto(file_id, enc_key, nonce, tag):
     _run("UPDATE files SET encrypted_aes_key = ?, nonce = ?, tag = ? WHERE id = ?",
          (enc_key, nonce, tag, file_id))
 
-def mark_opened(file_id):
+# Record Verification for Opened / Tampered
+def record_verification(file_id, status):
     with closing(get_connection()) as conn:
         row = conn.execute("SELECT recipient_id FROM files WHERE id = ?", (file_id,)).fetchone()
         if row is None:
             return
-        done = conn.execute("SELECT 1 FROM audit_log WHERE file_id = ? AND action = 'DOWNLOAD' "
-                            "AND success = 1", (file_id,)).fetchone()
-        if not done:
-            log_event(conn, row["recipient_id"], "DOWNLOAD", True, file_id=file_id)
+        log_event(conn, row["recipient_id"], "VERIFY", status == "verified",
+                  file_id=file_id, details=f"status={status}")

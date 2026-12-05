@@ -40,6 +40,7 @@ STATUS = {
     "integrity_failed": ("Integrity check failed", RED_TAG),
     "signature_invalid": ("Signature invalid", RED_TAG),
     "wrong_key": ("Wrong key", RED_TAG),
+    "tampered": ("Tampered", RED_TAG),
 }
 LOG_COLORS = {
     "Light": {"info": "#5F5E5A", "ok": "#3B6D11", "bad": "#A32D2D", "warn": "#854F0B"},
@@ -333,8 +334,6 @@ class LawSecure(ctk.CTk):
         ctk.CTkLabel(self.content, text=body, text_color=MUTED, wraplength=640, justify="left").pack(anchor="w")
 
     def password_field(self, parent, submit, width=300):
-        """Password entry with a show/hide (eye) icon inside the field.
-        Pressing Enter in the field submits."""
         row = ctk.CTkFrame(parent, fg_color="transparent")
         entry = ctk.CTkEntry(row, show="•", width=width, height=34, corner_radius=R,
                              fg_color=FIELD, border_color=BORDER, text_color=TEXT)
@@ -535,7 +534,7 @@ class LawSecure(ctk.CTk):
         self.apply_log_colors()
 
     def unread(self):
-        return sum(1 for f in database.inbox(self.user["id"]) if not f["opened"])
+        return sum(1 for f in database.inbox(self.user["id"]) if not f["opened"] and not f["tampered"])
 
     def navigate(self, name):
         self.current = name
@@ -626,7 +625,8 @@ class LawSecure(ctk.CTk):
         self.table_row(box, ["File", "To", "Sent", "SHA-256"], w, header=True)
         for f in files:
             row = self.table_row(box, [f["filename"], f["recipient"], f["created"], C.short(f["doc_hash"], 6)], w)
-            self.tag(row, "opened" if f["opened"] else "delivered", 90).grid(row=0, column=4, padx=6)
+            key = "tampered" if f["tampered"] else ("opened" if f["opened"] else "delivered")
+            self.tag(row, key, 90).grid(row=0, column=4, padx=6)
 
     def page_sent(self):
         self.header("Sent files", "Only encrypted copies are stored on the server.")
@@ -650,6 +650,7 @@ class LawSecure(ctk.CTk):
     def page_inbox(self):
         self.header("Inbox", "Opening a file unwraps the key, decrypts it, and verifies the sender's signature.")
         files = database.inbox(self.user["id"])
+        self.recheck_opened(files)
         if not files:
             return self.empty("No files yet", "Files sent to you will appear here.")
         w = [200, 90, 140]
@@ -657,14 +658,33 @@ class LawSecure(ctk.CTk):
         sf.pack(fill="both", expand=True)
         self.table_row(sf, ["File", "From", "Received"], w, header=True)
         for f in files:
-            key = self.status.get(f["id"]) or ("opened" if f["opened"] else "new")
+            if f["tampered"]:
+                key = "tampered"
+            else:
+                key = self.status.get(f["id"]) or ("opened" if f["opened"] else "new")
             row = self.table_row(sf, [f["filename"], f["sender"], f["created"]], w)
             self.tag(row, key).grid(row=0, column=3, padx=6)
-            if key == "verified" and f["id"] in self.plain:
+            if f["tampered"]:
+                self.btn(row, "Blocked", None, kind="ghost", width=140, height=26,
+                         state="disabled").grid(row=0, column=4, padx=3)
+            elif key == "verified" and f["id"] in self.plain:
                 self.btn(row, "Open", lambda i=f["id"]: self.launch(i), kind="ghost", width=70, height=26).grid(row=0, column=4, padx=3)
                 self.btn(row, "Save copy", lambda i=f["id"]: self.save_copy(i), kind="ghost", width=90, height=26).grid(row=0, column=5, padx=3)
             else:
                 self.btn(row, "Decrypt and open", lambda r=f: self.open_file(r), kind="ghost", width=140, height=26).grid(row=0, column=4, padx=3)
+
+    def recheck_opened(self, files):
+        for f in files:
+            if f["verify_status"] != "verified":
+                continue
+            sender = database.get_user_by_id(f["sender_id"])
+            _, status, _ = C.receive(self.priv, sender["public_key"], f, f["ciphertext"])
+            if status != "verified":
+                database.record_verification(f["id"], status)
+                self.plain.pop(f["id"], None)
+                self.status[f["id"]] = status
+                f.update(verify_status=status, opened=False, tampered=True)
+                self.log("integrity", f'"{f["filename"]}" no longer verifies: access blocked', "bad")
 
     def open_file(self, rec, demo=False):
         def work():
@@ -684,12 +704,14 @@ class LawSecure(ctk.CTk):
                                         text_color=GREEN_TXT if status == "verified" else RED_TXT)
                 return
             self.status[rec["id"]] = status
+            if plain is None:
+                self.plain.pop(rec["id"], None)
             if plain is not None:
                 self.plain[rec["id"]] = (rec["filename"], plain)
                 self.log("access", "Access granted: use Open or Save copy", "ok")
             else:
                 self.log("access", "Access denied: the file was not released", "bad")
-            database.mark_opened(rec["id"])
+            database.record_verification(rec["id"], status)
             self.navigate("Inbox")
         self.run_bg(work, done)
 
@@ -739,6 +761,8 @@ class LawSecure(ctk.CTk):
 
     def demo_flip(self):
         rec = self.demo_record()
+        self.plain.pop(rec["id"], None)
+        self.status.pop(rec["id"], None)
         data, index = C.flip_byte(rec["ciphertext"])
         database.write_cipher(rec["id"], data)
         self.log("integrity", f'DEMO: byte {index} of "{rec["filename"]}" flipped on the server', "warn")
@@ -746,6 +770,8 @@ class LawSecure(ctk.CTk):
 
     def demo_forge(self):
         rec = self.demo_record()
+        self.plain.pop(rec["id"], None)
+        self.status.pop(rec["id"], None)
         recipient = database.get_user_by_id(rec["recipient_id"])
         forged = C.forge_content(recipient["public_key"])
         database.write_cipher(rec["id"], forged["ciphertext"])
@@ -758,7 +784,6 @@ class LawSecure(ctk.CTk):
         if rec["recipient_id"] != self.user["id"]:
             self.log("access", f'DEMO: {self.user["username"]} is not the recipient of "{rec["filename"]}" and would not see it in an inbox', "warn")
         self.open_file(rec, demo=True)
-
 
 if __name__ == "__main__":
     database.init()
