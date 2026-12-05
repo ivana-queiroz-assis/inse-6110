@@ -1,4 +1,4 @@
-# App that will run LawSecure
+# LawSecure App
 import os
 import subprocess
 import sys
@@ -35,6 +35,7 @@ GRAY_TAG = (("#F1EFE8", "#444441"), ("#5F5E5A", "#D3D1C7"))
 STATUS = {
     "new": ("New", AMBER_TAG),
     "opened": ("Opened", GRAY_TAG),
+    "delivered": ("Delivered", GREEN_TAG),
     "verified": ("Verified", GREEN_TAG),
     "integrity_failed": ("Integrity check failed", RED_TAG),
     "signature_invalid": ("Signature invalid", RED_TAG),
@@ -48,7 +49,7 @@ DEMO_PW = "demo1234"
 LOG_FILE = os.path.join(database.BASE, "lawsecure_log.txt")
 R = 8
 
-class App(ctk.CTk):
+class LawSecure(ctk.CTk):
     def __init__(self):
         super().__init__()
         ctk.set_appearance_mode("light")
@@ -123,7 +124,7 @@ class App(ctk.CTk):
             return self.log("info", "No log file yet")
         self.open_path(LOG_FILE)
 
-    # Full Detail View - Encyrption / Decryption
+    # Full Detail View - Encryption / Decryption
     def send_detail_text(self):
         if not self.last_send:
             return "No file has been sent yet this session."
@@ -197,7 +198,7 @@ class App(ctk.CTk):
 
     # Password Verification 
     def show_password_check(self):
-        users = database.list_all_users()
+        users = database.list_users()
         win = ctk.CTkToplevel(self)
         win.title("Verify a password")
         win.geometry("560x460")
@@ -423,8 +424,8 @@ class App(ctk.CTk):
         if not username or not pw:
             return self.say("Enter a username and password.", True)
         if self.mode == "Register":
-            if len(pw) < 8:
-                return self.say("Use a password of at least 8 characters.", True)
+            if len(pw) < database.MIN_PASSWORD_LENGTH:
+                return self.say(f"Use a password of at least {database.MIN_PASSWORD_LENGTH} characters.", True)
             self.do_register(username, pw, self.role_menu.get(),
                              then=lambda: self.say("Account created. Log in to continue."))
         else:
@@ -440,15 +441,14 @@ class App(ctk.CTk):
         self.busy(True)
 
         def work():
-            if database.get_user(username):
-                raise ValueError("That username is taken. Try another.")
+            database.validate_new_user(username, pw, role.lower())
             self.log("auth", f'Registering "{username}" as {role.lower()}')
             salt, digest = C.hash_password(pw)
             self.log("auth", f"Password hashed with PBKDF2-HMAC-SHA256 ({C.PBKDF2_ITERATIONS:,} iterations)",
                      detail="plaintext password is never stored or logged")
             self.log("auth", f"Salt: {salt.hex()}")
             self.log("auth", f"Password hash: {digest.hex()}", "ok")
-            public, private = C.Lawyer(username).generate_rsa_keys(pw)
+            public, private = C.generate_rsa_keys(pw)
             self.log("keys", f"RSA-2048 key pair generated. Fingerprint {C.fingerprint(public)}", "ok",
                      detail=f"full public key fingerprint (SHA-256): {C.fingerprint_full(public)}")
             self.log("keys", "Private key encrypted with your password (scrypt + AES-256)",
@@ -596,10 +596,9 @@ class App(ctk.CTk):
                 doc = f.read()
             self.log("confidentiality", f'Sending "{os.path.basename(path)}" ({len(doc):,} bytes) to {name}')
             blob = C.send(self.priv, recipient["public_key"], doc, self.log)
-            database.add_file(self.user, recipient["id"], os.path.basename(path), blob)
+            new_id = database.add_file(self.user, recipient["id"], os.path.basename(path), blob)
             self.log("access", "Ciphertext and metadata stored on the server", "ok")
             self.log("notify", f"{name} notified: new file in inbox", "ok")
-            new_id = database.sent(self.user["id"])[0]["id"]
             self.sent_keys[new_id] = blob["aes_key"]
             self.last_send = {"filename": os.path.basename(path), "sender": self.user["username"],
                               "recipient": name, "blob": blob}
@@ -624,16 +623,10 @@ class App(ctk.CTk):
         w = [220, 110, 150, 130]
         box = ctk.CTkFrame(parent, fg_color="transparent")
         box.pack(fill="x")
-        self.table_row(box, ["File", "To", "Sent", "SHA-256"], w + [], header=True)
+        self.table_row(box, ["File", "To", "Sent", "SHA-256"], w, header=True)
         for f in files:
             row = self.table_row(box, [f["filename"], f["recipient"], f["created"], C.short(f["doc_hash"], 6)], w)
-            self.tag_for_sent(row, f)
-
-    def tag_for_sent(self, row, f):
-        self.tag(row, "opened" if f["opened"] else "new", 90).grid(row=0, column=4, padx=6)
-        row.winfo_children()[-1].configure(text="Opened" if f["opened"] else "Delivered",
-                                           fg_color=(GRAY_TAG if f["opened"] else GREEN_TAG)[0],
-                                           text_color=(GRAY_TAG if f["opened"] else GREEN_TAG)[1])
+            self.tag(row, "opened" if f["opened"] else "delivered", 90).grid(row=0, column=4, padx=6)
 
     def page_sent(self):
         self.header("Sent files", "Only encrypted copies are stored on the server.")
@@ -677,7 +670,7 @@ class App(ctk.CTk):
         def work():
             sender = database.get_user_by_id(rec["sender_id"])
             self.log("confidentiality", f'Opening "{rec["filename"]}" from {sender["username"]}')
-            return C.receive(self.priv, sender["public_key"], rec, database.read_cipher(rec), self.log)
+            return C.receive(self.priv, sender["public_key"], rec, rec["ciphertext"], self.log)
 
         def done(result, err):
             if err:
@@ -746,8 +739,8 @@ class App(ctk.CTk):
 
     def demo_flip(self):
         rec = self.demo_record()
-        data, index = C.flip_byte(database.read_cipher(rec))
-        database.write_cipher(rec, data)
+        data, index = C.flip_byte(rec["ciphertext"])
+        database.write_cipher(rec["id"], data)
         self.log("integrity", f'DEMO: byte {index} of "{rec["filename"]}" flipped on the server', "warn")
         self.demo_msg.configure(text="Ciphertext modified. Open the file as its recipient to see it rejected.", text_color=AMBER_TXT)
 
@@ -755,7 +748,7 @@ class App(ctk.CTk):
         rec = self.demo_record()
         recipient = database.get_user_by_id(rec["recipient_id"])
         forged = C.forge_content(recipient["public_key"])
-        database.write_cipher(rec, forged["ciphertext"])
+        database.write_cipher(rec["id"], forged["ciphertext"])
         database.replace_crypto(rec["id"], forged["aes_encrypted"], forged["nonce"], forged["tag"])
         self.log("authenticity", f'DEMO: content of "{rec["filename"]}" replaced, original signature kept', "warn")
         self.demo_msg.configure(text="Content replaced. Open the file as its recipient to see the signature fail.", text_color=AMBER_TXT)
@@ -769,4 +762,4 @@ class App(ctk.CTk):
 
 if __name__ == "__main__":
     database.init()
-    App().mainloop()
+    LawSecure().mainloop()

@@ -29,7 +29,6 @@ def fingerprint_full(public_pem):
 def fingerprint(public_pem):
     return fingerprint_full(public_pem)[:16]
 
-
 # Authentication
 def hash_password(password, salt=None):
     salt = salt or os.urandom(16)
@@ -40,31 +39,22 @@ def verify_password(password, salt, expected):
     _, digest = hash_password(password, salt)
     return secrets.compare_digest(digest, expected)
 
-class Lawyer:
+# Key generation
+def generate_rsa_keys(password):
+    key = RSA.generate(2048)
+    public_bytes = key.public_key().export_key(format="PEM")
+    private_bytes = key.export_key(passphrase=password, pkcs=8, protection="scryptAndAES256-CBC")
+    return public_bytes, private_bytes
 
-    def __init__(self, name):
-        self.name = name
-        self.rsa_private_key = None
-        self.rsa_public_key = None
-
-    def generate_rsa_keys(self, password):
-        key = RSA.generate(2048)
-        self.rsa_private_key = key
-        self.rsa_public_key = key.public_key()
-        public_bytes = self.rsa_public_key.export_key(format="PEM")
-        private_bytes = self.rsa_private_key.export_key(
-            passphrase=password, pkcs=8, protection="scryptAndAES256-CBC")
-        return public_bytes, private_bytes
-
+# Generate AES Private Keys
 def generate_aes_private_key():
     return get_random_bytes(32)
 
+# Load RSA Private Keys
 def load_rsa_private_key(encrypted_pem, password):
-    """Replaces the original's `with open(f'{sender.name}_private_file.pem')`
-    read: loads a private key from its encrypted bytes instead of a file."""
     return RSA.import_key(encrypted_pem, passphrase=password)
 
-# Sender - Encyrption
+# Sender - Encryption
 def sign(document, sender_private_key, log=_noop):
     doc_hash = SHA256.new(document)
     log("integrity", f"SHA-256 of document: {disp(doc_hash.digest())}",
@@ -93,7 +83,7 @@ def encrypt_data_with_AES(aes_symmetric_key, data):
     cipher_text, tag = cipher_aes.encrypt_and_digest(data)
     return cipher_text, tag, cipher_aes.nonce
 
-# Decryption with AES ** To be reviewed
+# Decryption with AES
 def decrypt_data_with_AES(aes_symmetric_key, cipher_text, nonce, tag):
     cipher_aes = AES.new(aes_symmetric_key, AES.MODE_GCM, nonce=nonce)
     return cipher_aes.decrypt_and_verify(cipher_text, tag)
@@ -103,7 +93,7 @@ def encryption_AES_key_with_public_RSA(rsa_public_key, aes_symmetric_key):
     encryption_rsa = PKCS1_OAEP.new(rsa_public_key, hashAlgo=SHA256)
     return encryption_rsa.encrypt(aes_symmetric_key)
 
-# Decryption with Private Key ** To be reviewed
+# Decryption with Private Key
 def decryption_AES_key_with_private_RSA(rsa_private_key, encrypted_aes_key):
     decryption_rsa = PKCS1_OAEP.new(rsa_private_key, hashAlgo=SHA256)
     return decryption_rsa.decrypt(encrypted_aes_key)
@@ -111,7 +101,6 @@ def decryption_AES_key_with_private_RSA(rsa_private_key, encrypted_aes_key):
 # Send Files
 def send(sender_private_key, recipient_public_key_pem, document, log=_noop):
     recipient_public_key = RSA.import_key(recipient_public_key_pem)
-
     signature, doc_hash = sign(document, sender_private_key, log)
     aes_private_key = generate_aes_private_key()
     log("confidentiality", "AES-256 key generated for this file only")
@@ -123,7 +112,6 @@ def send(sender_private_key, recipient_public_key_pem, document, log=_noop):
         detail=f"wrapped_key ({len(aes_encrypted)} B)={aes_encrypted.hex()}")
     log("confidentiality", f"Ciphertext preview: {ciphertext[:16].hex()}...",
         detail=f"ciphertext_head={ciphertext[:64].hex()}")
-
     return {
         "signature": signature,
         "aes_encrypted": aes_encrypted,
@@ -133,9 +121,6 @@ def send(sender_private_key, recipient_public_key_pem, document, log=_noop):
         "doc_hash": doc_hash,
         "aes_key": aes_private_key,
     }
-
-def send_via_internet(log=_noop):
-    log("access", "Recipient received the encrypted document, signature and wrapped AES key", "ok")
 
 # Receive Files
 def receive(recipient_private_key, sender_public_key_pem, record, ciphertext, log=_noop):
@@ -173,8 +158,7 @@ def receive(recipient_private_key, sender_public_key_pem, record, ciphertext, lo
         return None, "signature_invalid", details
     return plaintext, "verified", details
 
-
-# Demo Purposes for Tampering with sent files
+# Demo Purposes Tampering with Files
 def flip_byte(data):
     buf = bytearray(data)
     index = len(buf) // 2
