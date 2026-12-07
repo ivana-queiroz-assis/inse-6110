@@ -184,9 +184,9 @@ class LawSecure(ctk.CTk):
         win.title("Full cryptographic detail")
         win.geometry("760x640")
         win.after(50, lambda: win.focus())
-        ctk.CTkLabel(win, text="Full cryptographic detail — demo only, shows full key material",
+        ctk.CTkLabel(win, text="Full cryptographic detail",
                      font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=16, pady=(14, 2))
-        ctk.CTkLabel(win, text="Covers the most recent file sent and the most recent file opened in this session.",
+        ctk.CTkLabel(win, text="Details of Encryption and Decryption from Sender and Receiver",
                      text_color=MUTED).pack(anchor="w", padx=16, pady=(0, 8))
         box = ctk.CTkTextbox(win, wrap="word", fg_color=FIELD, text_color=TEXT,
                              font=ctk.CTkFont(family="Consolas", size=12))
@@ -207,8 +207,7 @@ class LawSecure(ctk.CTk):
 
         ctk.CTkLabel(win, text="Verify a password against a stored hash",
                      font=ctk.CTkFont(size=14, weight="bold")).pack(anchor="w", padx=16, pady=(16, 2))
-        ctk.CTkLabel(win, text="Loads that account's salt and PBKDF2-HMAC-SHA256 hash from lawsecure.db, "
-                               "hashes the password you type with the same salt and settings, and compares them.",
+        ctk.CTkLabel(win, text="Compares a given password with the stored salt and hash",
                      text_color=MUTED, wraplength=510, justify="left").pack(anchor="w", padx=16, pady=(0, 12))
 
         if not users:
@@ -733,7 +732,8 @@ class LawSecure(ctk.CTk):
 
     # Demo Tools Page
     def page_demo(self):
-        self.header("Demo tools",)
+        self.header("Demo tools",
+                     "Tampering Detection Logic")
         files = database.all_files()
         if not files:
             return self.empty("No files on the server", "Send a file first, then use these tools on it.")
