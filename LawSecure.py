@@ -733,8 +733,7 @@ class LawSecure(ctk.CTk):
 
     # Demo Tools Page
     def page_demo(self):
-        self.header("Demo tools",
-                    "For the presentation only. A real deployment would not include these. Tampering is permanent: send the file again to restore it.")
+        self.header("Demo tools",)
         files = database.all_files()
         if not files:
             return self.empty("No files on the server", "Send a file first, then use these tools on it.")
@@ -744,9 +743,9 @@ class LawSecure(ctk.CTk):
                                            button_hover_color=HOVER, text_color=TEXT, anchor="w")
         self.demo_pick.pack(anchor="w", pady=(0, 12))
         tools = (
-            ("Flip a byte in the ciphertext", "Integrity: the GCM tag check should fail.", self.demo_flip),
-            ("Replace content, keep signature", "Authenticity: decryption works, the signature check should fail.", self.demo_forge),
-            ("Try to open with my key", "Confidentiality: the file bypasses the inbox filter. Only the recipient's key can unwrap it.", self.demo_try),
+            ("Flip a byte in the ciphertext", "Integrity Check", self.demo_flip),
+            ("Replace content, keep signature", "Authenticity Check", self.demo_forge),
+            ("Try to open with my key", "Confidentiality Check", self.demo_try),
         )
         for label, note, command in tools:
             row = ctk.CTkFrame(self.content, fg_color="transparent")
