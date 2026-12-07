@@ -1,166 +1,221 @@
-# INSE 6110 – Part 04: Hybrid Encryption and Digital Signature
+# LawSecure
 
-A Python demo of how one lawyer (**Ivana, the sender**) securely prepares a PDF for another lawyer (**Karen, the receiver**). The script protects the document with three layers:
+**Secure file sharing for law firms.** A desktop app where lawyers and clients exchange confidential documents that are encrypted, signed, and tamper-evident.
 
-1. **Confidentiality**: the PDF is encrypted with a fresh random AES-256 key using AES-GCM.
-2. **Key protection**: that AES key is encrypted with **Karen's RSA public key** (RSA-OAEP), so only Karen can recover it.
-3. **Authenticity and integrity**: the PDF is signed with **Ivana's RSA private key** (RSA-PSS with SHA-256), so Karen can verify who sent it and that it was not altered.
+LawSecure combines three layers of protection, so a file stays private on the server, can only be opened by its intended recipient, and can be proven to come from the person who sent it:
 
-The result is bundled into a single package (a Python dictionary) and "sent" by a function that only prints a message, since no network is involved.
+| Goal | How it is achieved |
+|---|---|
+| **Confidentiality** | Each file is encrypted with its own random AES-256 key (AES-GCM). That key is then wrapped with the recipient's RSA public key (RSA-OAEP, SHA-256), so only the recipient can unlock it. |
+| **Integrity** | AES-GCM's authentication tag rejects any change to the stored ciphertext. |
+| **Authenticity** | The sender signs the document with their RSA private key (RSA-PSS, SHA-256). The recipient verifies it with the sender's public key. |
 
-This script covers the **sender side**. The receiver-side steps (decrypting the AES key, decrypting the PDF, and calling `verify()`) are not part of this file.
+The local SQLite database acting as the server only stores ciphertext, wrapped keys, and public keys. It never stores a plaintext file or an unencrypted private key.
+
+---
+
+## Features
+
+- **Accounts with two roles**, `Lawyer` and `Client`. Files can only travel between a lawyer and a client, never lawyer-to-lawyer or client-to-client.
+- **Password-based login** using PBKDF2-HMAC-SHA256 (600,000 iterations) with a random salt for each user.
+- **RSA-2048 key pairs** are created at registration for every user. The private key is stored encrypted with the user's password (scrypt + AES-256) and is only held in memory while logged in.
+- **Hybrid encryption and digital signatures** for every file sent.
+- **Inbox with live status tags**: New, Opened, Verified, Integrity check failed, Signature invalid, Wrong key, Tampered.
+- **Automatic re-verification**: files that were opened earlier are re-checked whenever the inbox loads, and blocked if they no longer verify.
+- **Audit log** in the database recording registrations, uploads, and verification results.
+- **Live security log panel** that explains each cryptographic step as it happens, with a "full detail" window and a text log file.
+- **Demo tools** to simulate attacks and watch the app catch them (see [Demo walkthrough](#demo-walkthrough)).
 
 ---
 
 ## How it works
 
+### Process of Encrypting a file before sending it
+
 ```mermaid
 flowchart TD
-    PDF[/"inse-6110-project.pdf"/]
-    IK[("Ivana's RSA key pair")]
-    KK[("Karen's RSA key pair")]
-    AES["generate_aes_private_key()<br/>random 256-bit AES key"]
+    DOC[/"Document"/]
+    SPRIV[("Sender's RSA private key")]
+    RPUB[("Recipient's RSA public key")]
+    AES["Generate random<br/>256-bit AES key"]
 
-    PDF --> SIGN["sign()<br/>RSA-PSS + SHA-256<br/>(Ivana's private key)"]
-    IK --> SIGN
+    DOC --> HASH["SHA-256 hash"]
+    HASH --> SIGN["Sign with RSA-PSS"]
+    SPRIV --> SIGN
     SIGN --> SIG["signature"]
 
-    PDF --> ENC["encrypt_data_with_AES()<br/>AES-GCM"]
+    DOC --> ENC["Encrypt with AES-GCM"]
     AES --> ENC
     ENC --> CT["ciphertext + tag + nonce"]
 
-    AES --> WRAP["encryption_AES_key_with_public_RSA()<br/>RSA-OAEP + SHA-256<br/>(Karen's public key)"]
-    KK --> WRAP
+    AES --> WRAP["Wrap with RSA-OAEP"]
+    RPUB --> WRAP
     WRAP --> EK["encrypted AES key"]
 
-    SIG --> PKG["package (dict)"]
-    CT --> PKG
-    EK --> PKG
-    PKG --> NET["send_via_internet()<br/>(simulated)"]
+    SIG --> DB[("SQLite database")]
+    CT --> DB
+    EK --> DB
 ```
 
-### Step by step
+### Process of decrypting a file once received
 
-1. `main` reads the PDF and creates the two `Lawyer` objects. Each lawyer generates **their own** RSA-2048 key pair, saved as PEM files.
-2. `send()` then does the following:
-   1. The **sender** generates a fresh 256-bit AES key. The receiver never holds the plaintext key.
-   2. The PDF is signed with the sender's private key (RSA-PSS, SHA-256).
-   3. The AES key is encrypted with the receiver's public key (RSA-OAEP, SHA-256).
-   4. The PDF is encrypted with the AES key (AES-GCM), producing the ciphertext, the authentication tag, and the nonce.
-   5. Everything is collected into one package and "sent".
+```mermaid
+flowchart TD
+    DB[("SQLite database")] --> EK["encrypted AES key"]
+    DB --> CT["ciphertext + tag + nonce"]
+    DB --> SIG["signature"]
+
+    RPRIV[("Recipient's RSA private key<br/>unlocked by password")] --> UNWRAP["Unwrap AES key<br/>RSA-OAEP"]
+    EK --> UNWRAP
+    UNWRAP -->|"fails"| WK["Wrong key: access denied"]
+
+    UNWRAP --> DEC["Decrypt and check tag<br/>AES-GCM"]
+    CT --> DEC
+    DEC -->|"tag mismatch"| IF["Integrity check failed: blocked"]
+
+    DEC --> PT["plaintext"]
+    PT --> VER["Verify RSA-PSS signature<br/>with sender's public key"]
+    SIG --> VER
+    VER -->|"invalid"| SI["Signature invalid: blocked"]
+    VER -->|"valid"| OK["Verified: Open or Save copy"]
+```
+
+The signature is computed over the **plaintext**, so the recipient must decrypt first and then verify.
 
 ### Who uses which key
 
 | Action | Key used | Why |
 |---|---|---|
-| Sign the document | Ivana's **private** key | Only Ivana can produce a signature that her public key verifies. |
-| Verify the signature | Ivana's **public** key | Anyone can check it, nobody can forge it. |
-| Encrypt the AES key | Karen's **public** key | Anyone can lock it for Karen. |
-| Decrypt the AES key | Karen's **private** key | Only Karen can unlock it. |
+| Sign a document | Sender's **private** key | Only the sender can produce a signature their public key verifies. |
+| Verify the signature | Sender's **public** key | Anyone can check it, nobody can forge it. |
+| Wrap the AES key | Recipient's **public** key | Anyone can lock it for the recipient. |
+| Unwrap the AES key | Recipient's **private** key | Only the recipient can unlock it. |
 
-No key pair is used for both signing and encryption, and neither lawyer ever has the other's private key.
+No key pair is used for both signing and encryption.
 
 ---
 
-## The package
+## Getting started
 
-`send()` returns a dictionary with five entries, all of type `bytes`:
+### Requirements
 
-| Field | Content | Size |
+- Python 3.8 or newer (developed on Python 3.11)
+- Tkinter (included with the standard Python installers for Windows and macOS)
+- [`customtkinter`](https://github.com/TomSchimansky/CustomTkinter) for the interface
+- [`pycryptodome`](https://pycryptodome.readthedocs.io/) for the cryptography
+
+### Install
+
+First, get the code using **one** of these two options.
+
+**Option A: clone with Git**
+
+```bash
+git clone https://github.com/ivana-queiroz-assis/inse-6110.git
+cd LawSecure
+```
+
+**Option B: download the ZIP**
+
+1. On the GitHub page, click the green **Code** button, then **Download ZIP**.
+2. Extract the ZIP file
+3. Open a terminal in the extracted folder (the one containing `LawSecure.py`).
+
+```bash
+cd path/to/LawSecure
+```
+
+Then install the dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+### Run
+
+```bash
+python LawSecure.py
+```
+
+On first launch the app creates `lawsecure.db` from `schema.sql` automatically. There is nothing else to configure.
+
+---
+
+## Demo walkthrough
+
+The login screen has three one-click **demo accounts**: `demo_lawyer`, `demo_client`, and `demo_client2`. Clicking one creates the account on first use. The password for all of them is `demo1234`.
+
+1. **Send a file.** Log in as `demo_lawyer`, open **Send file**, pick `demo_client` as the recipient, choose any file, and send. Watch the security log at the bottom show the hash, signature, AES-GCM encryption, and key wrapping.
+2. **Receive it.** Log out, log in as `demo_client`, open **Inbox**, and click **Decrypt and open**. The log shows the key unwrap, the GCM tag check, and the signature check. The file is tagged **Verified** and can be opened or saved.
+3. **Break it on purpose.** Open **Demo tools**, select the file, and try each attack:
+
+| Demo Tampering Tools | What it does | What the recipient sees |
 |---|---|---|
-| `signature` | RSA-PSS signature of the PDF | 256 bytes (RSA-2048) |
-| `aes_encrypted` | The AES key, encrypted with Karen's public key | 256 bytes |
-| `ciphertext` | The PDF, encrypted with AES-GCM | Same size as the PDF |
-| `tag` | GCM authentication tag | 16 bytes |
-| `nonce` | GCM nonce | 16 bytes |
+| **Flip a byte in the ciphertext** | Modifies one byte of the stored file. | *Integrity check failed*. The GCM tag no longer matches, so no plaintext is released. |
+| **Replace content, keep signature** | Swaps in different encrypted content (validly encrypted for the recipient) but keeps the original signature. | *Signature invalid*. Decryption succeeds, but the signature does not match the new content. |
+| **Try to open with my key** | Attempts to open someone else's file with your own private key. Try it as `demo_client2`. | *Wrong key*. The AES key cannot be unwrapped. |
 
-The receiver needs the nonce and the tag together with the ciphertext to decrypt and authenticate. They are not secret. Only the AES key is.
+Each tampering tool has a goal of breaking one of the cryptogrphic goals: integrity, authenticity, and confidentiality.
 
 ---
 
-## Code overview
+## Project structure
 
-| Function / class | Purpose |
+```
+LawSecure/
+├── LawSecure.py        # GUI application (CustomTkinter) and entry point
+├── crypto_utils.py     # All cryptography: hashing, keys, AES, RSA, sign/verify, send/receive
+├── database.py         # SQLite access layer, validation, and audit logging
+├── schema.sql          # Table definitions (users, files, audit_log)
+├── requirements.txt    # Python dependencies
+├── lawsecure.db        # Created at runtime (SQLite database)
+└── lawsecure_log.txt   # Created at runtime (security log of the current session)
+```
+
+| File | Responsibility |
 |---|---|
-| `Lawyer` | A participant with a name and their own RSA key pair (`rsa_private_key`, `rsa_public_key`). |
-| `Lawyer.generate_rsa_keys()` | Generates an RSA-2048 pair and saves `<name>_public_key_file.pem` and `<name>_private_file.pem`. |
-| `generate_aes_private_key()` | Returns 32 random bytes to use as the AES-256 key. |
-| `sign(document, sender)` | Loads the sender's private key from its PEM file, signs the document with RSA-PSS + SHA-256, writes `signature_file`, and returns the signature bytes. |
-| `verify(document, signature, sender_public_key)` | Prints whether a signature is valid. It is defined here for the receiver side and is not called by `main`. |
-| `encrypt_data_with_AES(key, data)` | Encrypts with AES-GCM and returns `(ciphertext, tag, nonce)`. |
-| `encryption_AES_key_with_public_RSA(public_key, aes_key)` | Encrypts the AES key with RSA-OAEP (SHA-256). |
-| `send(sender, receiver, document)` | Runs the whole sender-side pipeline and returns the package. |
-| `send_via_internet(...)` | Placeholder that simulates delivery by printing a message. |
-| `read_file()` | Reads `inse-6110-project.pdf` as bytes. |
+| `crypto_utils.py` | `hash_password`, `generate_rsa_keys`, `sign`, `verify`, `encrypt_data_with_AES`, `encryption_AES_key_with_public_RSA`, `send`, `receive`, plus the tampering helpers used by the demo tools. |
+| `database.py` | User and file storage, `inbox` / `sent` queries, username and password validation, role enforcement, and `log_event` for the audit trail. |
+| `LawSecure.py` | Login and registration, role-based navigation (Send file, Sent files, Inbox, directory, Demo tools), the security log panel, and background threads so the UI stays responsive during key generation. |
 
----
+### Database schema
 
-## Requirements
-
-- Python 3.8+
-- [PyCryptodome](https://pycryptodome.readthedocs.io/)
-
-```bash
-pip install pycryptodome
-```
-
-> Install `pycryptodome`, not `pycrypto`. Both use the `Crypto` import name, but `pycrypto` is unmaintained and does not provide `Crypto.Signature.pss`.
-
-## Usage
-
-1. Put the PDF in the same folder as the script and name it `inse-6110-project.pdf` (or change `DOCUMENT_PATH` at the top of the script).
-2. Run:
-
-```bash
-python part-04-encryption.py
-```
-
-### Files created
-
-| File | Contents |
+| Table | Stores |
 |---|---|
-| `Ivana_public_key_file.pem` / `Ivana_private_file.pem` | Sender's RSA key pair |
-| `Karen_public_key_file.pem` / `Karen_private_file.pem` | Receiver's RSA key pair |
-| `signature_file` | The signature of the PDF |
+| `users` | Username, role, password hash and salt, public key, and the password-encrypted private key. |
+| `files` | Sender, recipient, filename, ciphertext, wrapped AES key, nonce, tag, and signature. |
+| `audit_log` | Who did what (`REGISTER`, `UPLOAD`, `VERIFY`), on which file, whether it succeeded, and details. |
 
-The `*_private_file.pem` files are secret. Do not commit them to version control.
-
-### Example output
-
-```
-Lawyer received the document encrypted, signature and the aes symmetric key!
-{'signature': b'...', 'aes_encrypted': b'...', 'ciphertext': b'...', 'tag': b'...', 'nonce': b'...'}
-```
-
-The second line is the full package printed as raw bytes, so its length grows with the size of the PDF.
-
----
-
-## Cryptographic primitives
+### Cryptographic primitives
 
 | Goal | Algorithm | Library class |
 |---|---|---|
+| Password hashing | PBKDF2-HMAC-SHA256, 600,000 iterations | `hashlib.pbkdf2_hmac` |
+| Private key protection | scrypt + AES-256-CBC (PKCS#8) | `Crypto.PublicKey.RSA.export_key` |
 | Symmetric encryption | AES-GCM, 256-bit key | `Crypto.Cipher.AES` |
-| Key encryption | RSA-OAEP with SHA-256, 2048-bit key | `Crypto.Cipher.PKCS1_OAEP` |
+| Key wrapping | RSA-OAEP with SHA-256, 2048-bit key | `Crypto.Cipher.PKCS1_OAEP` |
 | Digital signature | RSA-PSS with SHA-256 | `Crypto.Signature.pss` |
-| Hashing | SHA-256 | `Crypto.Hash.SHA256` |
-| Randomness | OS-provided secure random bytes | `Crypto.Random.get_random_bytes` |
+| Randomness | OS secure random bytes | `Crypto.Random.get_random_bytes` |
 
 ---
 
 ## Limitations
 
-This is a classroom demo, not production code:
+- **Local server only.** The "server" is a SQLite file on the same machine. There is no network layer, TLS, or real authentication service.
+- **Public keys are trusted as stored.** A real deployment would need certificates or another trusted way to distribute public keys so nobody can substitute their own.
+- **The security log shows sensitive values.** To make the cryptography visible for teaching, the log displays salts, password hashes, nonces, and signatures, and writes them to `lawsecure_log.txt`. Real systems should never log these.
+- **Demo tools are deliberately unsafe.** Any logged-in user can modify any stored file from the Demo tools page. This exists only to demonstrate tamper detection.
+- **Decrypted copies touch disk.** "Open" writes a plaintext copy to the system temp folder, and "Save copy" writes it wherever you choose.
+- **Demo accounts use a known password** (`demo1234`).
+- **No password recovery.** The private key is encrypted with the user's password, so a forgotten password means the account's files cannot be recovered.
 
-- **Sender side only.** The script does not decrypt the AES key, decrypt the PDF, or call `verify()`. The signature is computed over the plaintext PDF, so the receiver must decrypt first and then verify.
-- **New keys on every run.** The RSA pairs are regenerated and the PEM files overwritten each time, so signatures and packages from an earlier run cannot be verified or decrypted with the new keys.
-- **`sign()` reads the private key from disk.** `generate_rsa_keys()` must run before `send()`.
-- **Private keys are stored unencrypted.** For real use, protect them with a passphrase: `export_key(passphrase=..., pkcs=8, protection=...)`.
-- **Public keys are shared in-process.** A real system needs a trusted way to distribute them (for example certificates) so nobody can substitute their own.
-- **The package is an in-memory dictionary.** A real system would serialize it (for example JSON with base64 values) and send it over a network.
 
----
+## Authors
 
-## Author
+- Michel Kandalaft
+- Alexandre Badji
+- Karen Florian Esquivel
+- Ivana Queiroz de Assis
+- Carine Makougne Tanka  
 
-Ivana Assis – Concordia University, INSE 6110
+Concordia University, INSE 6110
